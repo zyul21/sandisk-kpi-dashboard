@@ -1,0 +1,37 @@
+@import "tailwindcss";
+
+@layer base {
+    :root{
+    --sd-maroon: #4a0e17;
+    --sd-maroon-dark: #33080f;
+    --sd-crimson: #e1251b;
+    --sd-rose: #b85450;
+    }
+
+    body {
+        font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        background-color: #f8fafc;
+        color: #0f172a;
+    }
+
+    .font-mono-num {
+        font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-variant-numeric: tabular-nums;
+    }
+}
+
+/* Custom subtle scrollbars for data tables and panels */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #f1f5f9;
+}
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
