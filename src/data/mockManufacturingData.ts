@@ -774,9 +774,8 @@ export const INITIAL_REPORT_SCHEDULES: ReportSchedule[] = [
     frequency: 'Daily',
     format: 'PDF',
     recipients: 'fab-managers@sandisk.example.com, qa-leads@sandisk.example.com',
-    nextRun: '2026-11-26 07:00 MYT',
-    lastGenerated: '2026-11-25 07:00 MYT',
-    validatedAgainstLive: true,
+    nextRun: 'Daily at 07:00',
+    lastGenerated: 'Not run yet',
     enabled: true,
   },
   {
@@ -785,9 +784,8 @@ export const INITIAL_REPORT_SCHEDULES: ReportSchedule[] = [
     frequency: 'Weekly',
     format: 'Excel',
     recipients: 'ops-director@sandisk.example.com, erp-analytics@sandisk.example.com',
-    nextRun: '2026-11-30 08:00 MYT',
-    lastGenerated: '2026-11-23 08:00 MYT',
-    validatedAgainstLive: true,
+    nextRun: 'Every Monday at 08:00',
+    lastGenerated: 'Not run yet',
     enabled: true,
   },
 ];

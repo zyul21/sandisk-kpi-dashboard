@@ -145,7 +145,6 @@ export interface ReportSchedule {
   recipients: string;
   nextRun: string;
   lastGenerated: string;
-  validatedAgainstLive: boolean;
   enabled: boolean;
 }
 

@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { PackagePlus, Search, X } from 'lucide-react';
 import type {
+  DeliveryDetails,
   DeliveryStatus,
   NewProduct,
   ProductCondition,
@@ -11,9 +12,13 @@ import type {
 } from '../types/tracking';
 import {
   DELIVERY_STATUSES,
+  ISSUE_TYPES,
   NO_PRODUCT_FILTERS,
   PRODUCT_CONDITIONS,
+  countIssues,
+  datesForStatus,
   defaultLocation,
+  deliveryTiming,
   filterProducts,
   formatDateTime,
   locationName,
@@ -22,7 +27,8 @@ import {
   validateNewProduct,
   validateUpdate,
 } from '../utils/productTracking';
-import { CONDITION_COLORS, ConditionBadge, StatusLabel } from './TrackingBadges';
+import { formatDate } from '../utils/dates';
+import { CONDITION_COLORS, ConditionBadge, LateBadge, StatusLabel } from './TrackingBadges';
 
 /** The page adds who, when and where from. The form only gives the details. */
 export type ProductUpdateInput = Omit<ProductUpdate, 'by' | 'at' | 'source'>;
@@ -31,6 +37,7 @@ export type NewProductInput = Omit<NewProduct, 'by' | 'at' | 'source'>;
 interface ProductTrackingProps {
   products: TrackedProduct[];
   locations: TrackingLocation[];
+  today: string;
   filters: ProductFilters;
   onChangeFilters: (filters: ProductFilters) => void;
   selectedProductId: string | null;
@@ -42,6 +49,17 @@ interface ProductTrackingProps {
 
 const ROWS_PER_STEP = 100;
 
+const TABLE_HEADINGS: { text: string; right?: boolean }[] = [
+  { text: 'Product' },
+  { text: 'Quantity', right: true },
+  { text: 'Sent to' },
+  { text: 'Status' },
+  { text: 'Condition' },
+  { text: 'Shipped' },
+  { text: 'Delivered' },
+  { text: 'Days', right: true },
+];
+
 const inputClass =
   'w-full text-xs px-3 py-2 rounded-lg border border-slate-300 bg-white text-slate-800 focus:outline-none focus:border-[#4A0E17]';
 const primaryButton =
@@ -50,6 +68,7 @@ const primaryButton =
 export const ProductTracking: React.FC<ProductTrackingProps> = ({
   products,
   locations,
+  today,
   filters,
   onChangeFilters,
   selectedProductId,
@@ -61,7 +80,11 @@ export const ProductTracking: React.FC<ProductTrackingProps> = ({
   const [adding, setAdding] = useState(false);
   const [rowLimit, setRowLimit] = useState(ROWS_PER_STEP);
 
-  const visible = useMemo(() => filterProducts(products, filters), [products, filters]);
+  const visible = useMemo(
+    () => filterProducts(products, filters, locations, today),
+    [products, filters, locations, today]
+  );
+  const issues = useMemo(() => countIssues(products), [products]);
   const selected = products.find((p) => p.id === selectedProductId) ?? null;
   const hasFilter = JSON.stringify(filters) !== JSON.stringify(NO_PRODUCT_FILTERS);
 
@@ -84,7 +107,7 @@ export const ProductTracking: React.FC<ProductTrackingProps> = ({
             type="search"
             value={filters.search}
             onChange={(e) => change({ search: e.target.value })}
-            placeholder="Search product ID, name, location or person"
+            placeholder="Search product ID, name, shipment, location or person"
             className={`${inputClass} pl-9`}
           />
         </label>
@@ -112,6 +135,40 @@ export const ProductTracking: React.FC<ProductTrackingProps> = ({
           options={PRODUCT_CONDITIONS.map((c) => ({ value: c, label: c }))}
           onChange={(condition) => change({ condition: condition as ProductFilters['condition'] })}
         />
+        <FilterSelect
+          label="Problem"
+          value={filters.issueType}
+          options={issues.map(({ issue }) => ({ value: issue, label: issue }))}
+          onChange={(issueType) => change({ issueType })}
+        />
+        <label className="flex items-center gap-1.5 text-xs text-slate-700">
+          Shipped from
+          <input
+            type="date"
+            value={filters.shippedFrom}
+            onChange={(e) => change({ shippedFrom: e.target.value })}
+            className={`${inputClass} !w-auto`}
+          />
+        </label>
+        <label className="flex items-center gap-1.5 text-xs text-slate-700">
+          to
+          <input
+            type="date"
+            aria-label="Shipped to"
+            value={filters.shippedTo}
+            onChange={(e) => change({ shippedTo: e.target.value })}
+            className={`${inputClass} !w-auto`}
+          />
+        </label>
+        <label className="flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={filters.lateOnly}
+            onChange={(e) => change({ lateOnly: e.target.checked })}
+            className="accent-[#4A0E17]"
+          />
+          Late only
+        </label>
         {hasFilter && (
           <button
             onClick={() => change(NO_PRODUCT_FILTERS)}
@@ -145,18 +202,20 @@ export const ProductTracking: React.FC<ProductTrackingProps> = ({
             <table className="w-full text-xs">
               <thead className="bg-slate-50 text-slate-600 border-b border-slate-200 sticky top-0">
                 <tr>
-                  {['Product', 'Sent from', 'Sent to', 'Status', 'Condition', 'Last checked'].map(
-                    (heading) => (
-                      <th key={heading} className="text-left font-semibold py-2.5 px-3 whitespace-nowrap">
-                        {heading}
-                      </th>
-                    )
-                  )}
+                  {TABLE_HEADINGS.map(({ text, right }) => (
+                    <th
+                      key={text}
+                      className={`font-semibold py-2.5 px-3 whitespace-nowrap ${right ? 'text-right' : 'text-left'}`}
+                    >
+                      {text}
+                    </th>
+                  ))}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {visible.slice(0, rowLimit).map((p) => {
                   const now = p.events[0];
+                  const { days, late } = deliveryTiming(p, locations, today);
                   const open = () => {
                     setAdding(false);
                     onSelectProduct(p.id);
@@ -180,12 +239,16 @@ export const ProductTracking: React.FC<ProductTrackingProps> = ({
                           {p.id}
                         </button>
                         <div className="text-[11px] text-slate-500">{p.name}</div>
+                        <div className="text-[11px] text-slate-500 font-mono-num">{p.shipmentNo}</div>
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono-num text-slate-700">
+                        {p.quantity.toLocaleString()}
                       </td>
                       <td className="py-2.5 px-3 text-slate-700">
-                        {locationName(locations, p.originId)}
-                      </td>
-                      <td className="py-2.5 px-3 text-slate-700">
-                        {locationName(locations, p.destinationId)}
+                        <div>{locationName(locations, p.destinationId)}</div>
+                        <div className="text-[11px] text-slate-500">
+                          from {locationName(locations, p.originId)}
+                        </div>
                       </td>
                       <td className="py-2.5 px-3">
                         <StatusLabel status={now.status} />
@@ -193,9 +256,19 @@ export const ProductTracking: React.FC<ProductTrackingProps> = ({
                       <td className="py-2.5 px-3">
                         <ConditionBadge condition={now.condition} />
                       </td>
-                      <td className="py-2.5 px-3 whitespace-nowrap">
-                        <div className="text-slate-700">{now.by}</div>
-                        <div className="text-[11px] text-slate-500">{formatDateTime(now.at)}</div>
+                      <td className="py-2.5 px-3 whitespace-nowrap text-slate-700">
+                        {p.shippedDate ? formatDate(p.shippedDate) : '-'}
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap text-slate-700">
+                        {p.deliveredDate ? formatDate(p.deliveredDate) : '-'}
+                      </td>
+                      <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                        <span className="font-mono-num text-slate-700">{days ?? '-'}</span>
+                        {late && (
+                          <div className="mt-0.5">
+                            <LateBadge />
+                          </div>
+                        )}
                       </td>
                     </tr>
                   );
@@ -205,7 +278,7 @@ export const ProductTracking: React.FC<ProductTrackingProps> = ({
             {visible.length === 0 && (
               <p className="px-5 py-10 text-center text-xs text-slate-500">
                 {products.length === 0
-                  ? 'No products yet.'
+                  ? 'No products yet. An Engineer or System Admin can upload them on the Upload & Data Quality page.'
                   : 'No products match. Try another search or clear the filters.'}
               </p>
             )}
@@ -228,6 +301,7 @@ export const ProductTracking: React.FC<ProductTrackingProps> = ({
             <AddProductForm
               products={products}
               locations={locations}
+              today={today}
               onCancel={() => setAdding(false)}
               onAdd={(product) => {
                 onAddProduct(product);
@@ -239,13 +313,14 @@ export const ProductTracking: React.FC<ProductTrackingProps> = ({
               key={`${selected.id}-${selected.events.length}`}
               product={selected}
               locations={locations}
+              today={today}
               canUpdate={canUpdate}
               onClose={() => onSelectProduct(null)}
               onUpdate={onUpdateProduct}
             />
           ) : (
             <p className="px-6 py-16 text-center text-xs text-slate-500">
-              Click a product to see its movement history
+              Click a product to see its dates and history
               {canUpdate ? ' and update it.' : '.'}
             </p>
           )}
@@ -283,8 +358,8 @@ const Field: React.FC<{ label: string; children: React.ReactNode }> = ({ label, 
   </label>
 );
 
-/** Status, condition, location and note. Both forms use the same four fields. */
-interface CheckDraft {
+/** Status, dates, condition, location and note. Both forms use the same fields. */
+interface CheckDraft extends Pick<DeliveryDetails, 'shippedDate' | 'deliveredDate' | 'issueType'> {
   status: DeliveryStatus;
   condition: ProductCondition;
   location: string;
@@ -293,9 +368,10 @@ interface CheckDraft {
 
 const CheckFields: React.FC<{
   draft: CheckDraft;
+  today: string;
   onChange: (patch: Partial<CheckDraft>) => void;
   onChangeStatus: (status: DeliveryStatus) => void;
-}> = ({ draft, onChange, onChangeStatus }) => (
+}> = ({ draft, today, onChange, onChangeStatus }) => (
   <>
     <Field label="Delivery status">
       <select
@@ -308,6 +384,32 @@ const CheckFields: React.FC<{
         ))}
       </select>
     </Field>
+    {draft.status !== 'Packed' && (
+      <div className="grid grid-cols-2 gap-2">
+        <Field label="Shipped date">
+          <input
+            type="date"
+            required
+            max={today}
+            value={draft.shippedDate ?? ''}
+            onChange={(e) => onChange({ shippedDate: e.target.value || null })}
+            className={inputClass}
+          />
+        </Field>
+        {draft.status === 'Delivered' && (
+          <Field label="Delivered date">
+            <input
+              type="date"
+              required
+              max={today}
+              value={draft.deliveredDate ?? ''}
+              onChange={(e) => onChange({ deliveredDate: e.target.value || null })}
+              className={inputClass}
+            />
+          </Field>
+        )}
+      </div>
+    )}
     <fieldset className="text-xs">
       <legend className="font-semibold text-slate-700 mb-1">Condition</legend>
       <div className="grid grid-cols-3 gap-2">
@@ -337,6 +439,21 @@ const CheckFields: React.FC<{
         ))}
       </div>
     </fieldset>
+    {draft.condition !== 'Good' && (
+      <Field label="Problem type">
+        <select
+          value={draft.issueType}
+          onChange={(e) => onChange({ issueType: e.target.value })}
+          className={inputClass}
+        >
+          <option value="">Not given</option>
+          {/* A file can use a type that is not in the list. */}
+          {[...new Set([...ISSUE_TYPES, draft.issueType])].filter(Boolean).map((type) => (
+            <option key={type}>{type}</option>
+          ))}
+        </select>
+      </Field>
+    )}
     <Field label="Current location">
       <input
         value={draft.location}
@@ -356,6 +473,13 @@ const CheckFields: React.FC<{
   </>
 );
 
+const Fact: React.FC<{ label: string; value: string }> = ({ label, value }) => (
+  <div>
+    <dt className="text-[11px] text-slate-500">{label}</dt>
+    <dd className="font-semibold text-slate-800">{value}</dd>
+  </div>
+);
+
 const FormError: React.FC<{ message: string | null }> = ({ message }) =>
   message ? (
     <p role="alert" className="text-xs text-red-800 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
@@ -366,19 +490,25 @@ const FormError: React.FC<{ message: string | null }> = ({ message }) =>
 const ProductDetails: React.FC<{
   product: TrackedProduct;
   locations: TrackingLocation[];
+  today: string;
   canUpdate: boolean;
   onClose: () => void;
   onUpdate: (update: ProductUpdateInput) => void;
-}> = ({ product, locations, canUpdate, onClose, onUpdate }) => {
+}> = ({ product, locations, today, canUpdate, onClose, onUpdate }) => {
   const now = product.events[0];
+  const { days, normalDays, late } = deliveryTiming(product, locations, today);
   const originName = locationName(locations, product.originId);
   const destinationName = locationName(locations, product.destinationId);
   const [draft, setDraft] = useState<CheckDraft>({
     status: now.status,
+    shippedDate: product.shippedDate,
+    deliveredDate: product.deliveredDate,
     condition: now.condition,
+    issueType: product.issueType,
     location: now.location,
     note: '',
   });
+  const [locationTyped, setLocationTyped] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   return (
@@ -393,6 +523,7 @@ const ProductDetails: React.FC<{
           <div className="mt-2 flex items-center gap-3">
             <StatusLabel status={now.status} />
             <ConditionBadge condition={now.condition} />
+            {late && <LateBadge />}
           </div>
         </div>
         <button
@@ -404,11 +535,35 @@ const ProductDetails: React.FC<{
         </button>
       </div>
 
+      <dl className="px-5 py-4 border-b border-slate-200 grid grid-cols-2 gap-x-4 gap-y-3 text-xs">
+        <Fact label="Quantity" value={`${product.quantity.toLocaleString()} units`} />
+        <Fact label="Shipment" value={product.shipmentNo || 'Not given'} />
+        <Fact
+          label="Shipped"
+          value={product.shippedDate ? formatDate(product.shippedDate) : 'Not yet'}
+        />
+        <Fact
+          label="Delivered"
+          value={product.deliveredDate ? formatDate(product.deliveredDate) : 'Not yet'}
+        />
+        {days !== null && (
+          <Fact
+            label="Delivery time"
+            value={`${days} ${days === 1 ? 'day' : 'days'}${product.deliveredDate ? '' : ' so far'}${
+              normalDays === null ? '' : ` (normal ${normalDays})`
+            }`}
+          />
+        )}
+        {now.condition !== 'Good' && (
+          <Fact label="Problem type" value={product.issueType || 'Not given'} />
+        )}
+      </dl>
+
       {canUpdate && (
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            const problem = validateUpdate(now, draft);
+            const problem = validateUpdate(now, draft, today);
             setError(problem);
             if (!problem) onUpdate({ productId: product.id, ...draft });
           }}
@@ -417,15 +572,28 @@ const ProductDetails: React.FC<{
           <h3 className="text-xs font-bold text-slate-900">Update this product</h3>
           <CheckFields
             draft={draft}
-            onChange={(patch) => setDraft((prev) => ({ ...prev, ...patch }))}
+            today={today}
+            onChange={(patch) => {
+              if (patch.location !== undefined) setLocationTyped(true);
+              setDraft((prev) => ({ ...prev, ...patch }));
+            }}
             onChangeStatus={(status) =>
               setDraft((prev) => ({
                 ...prev,
                 status,
-                location:
-                  status === now.status
-                    ? now.location
-                    : defaultLocation(status, originName, destinationName),
+                ...datesForStatus(
+                  status,
+                  {
+                    shippedDate: prev.shippedDate ?? product.shippedDate,
+                    deliveredDate: prev.deliveredDate ?? product.deliveredDate,
+                  },
+                  today
+                ),
+                location: locationTyped
+                  ? prev.location
+                  : status === now.status
+                  ? now.location
+                  : defaultLocation(status, originName, destinationName),
               }))
             }
           />
@@ -437,7 +605,7 @@ const ProductDetails: React.FC<{
       )}
 
       <div className="px-5 py-4">
-        <h3 className="text-xs font-bold text-slate-900">Movement history</h3>
+        <h3 className="text-xs font-bold text-slate-900">Update history</h3>
         <ol className="mt-3 space-y-4 border-l-2 border-slate-200 ml-1.5">
           {product.events.map((event) => (
             <li key={event.id} className="relative pl-4">
@@ -450,6 +618,11 @@ const ProductDetails: React.FC<{
                 {event.status} · {event.condition}
               </div>
               <div className="text-xs text-slate-600">{event.location}</div>
+              {event.changes.map((change) => (
+                <div key={change} className="text-xs text-slate-600">
+                  {change}
+                </div>
+              ))}
               {event.note && <p className="text-xs text-slate-700 mt-0.5">“{event.note}”</p>}
               <div className="text-[11px] text-slate-500">
                 {formatDateTime(event.at)} · {event.by} · {event.source}
@@ -465,18 +638,24 @@ const ProductDetails: React.FC<{
 const AddProductForm: React.FC<{
   products: TrackedProduct[];
   locations: TrackingLocation[];
+  today: string;
   onCancel: () => void;
   onAdd: (product: NewProductInput) => void;
-}> = ({ products, locations, onCancel, onAdd }) => {
+}> = ({ products, locations, today, onCancel, onAdd }) => {
   const plants = locations.filter((l) => l.type === 'Plant' && l.active);
   const destinations = locations.filter((l) => l.type === 'Destination' && l.active);
   const [id, setId] = useState(() => nextProductId(products));
   const [name, setName] = useState('');
+  const [quantity, setQuantity] = useState('');
+  const [shipmentNo, setShipmentNo] = useState('');
   const [originId, setOriginId] = useState('');
   const [destinationId, setDestinationId] = useState('');
   const [draft, setDraft] = useState<CheckDraft>({
     status: 'Packed',
+    shippedDate: null,
+    deliveredDate: null,
     condition: 'Good',
+    issueType: '',
     location: '',
     note: '',
   });
@@ -497,8 +676,17 @@ const AddProductForm: React.FC<{
     <form
       onSubmit={(e) => {
         e.preventDefault();
-        const product = { ...draft, id, name, originId, destinationId, location };
-        const problem = validateNewProduct(products, locations, product);
+        const product = {
+          ...draft,
+          id,
+          name,
+          quantity: Number(quantity),
+          shipmentNo,
+          originId,
+          destinationId,
+          location,
+        };
+        const problem = validateNewProduct(products, locations, product, today);
         setError(problem);
         if (!problem) onAdd({ ...product, id: normaliseProductId(id) });
       }}
@@ -511,6 +699,23 @@ const AddProductForm: React.FC<{
       <Field label="Product name">
         <input value={name} onChange={(e) => setName(e.target.value)} className={inputClass} />
       </Field>
+      <div className="grid grid-cols-2 gap-2">
+        <Field label="Quantity (units in the box)">
+          <input
+            inputMode="numeric"
+            value={quantity}
+            onChange={(e) => setQuantity(e.target.value)}
+            className={inputClass}
+          />
+        </Field>
+        <Field label="Shipment number (optional)">
+          <input
+            value={shipmentNo}
+            onChange={(e) => setShipmentNo(e.target.value)}
+            className={inputClass}
+          />
+        </Field>
+      </div>
       <Field label="Sent from">
         <select value={originId} onChange={(e) => setOriginId(e.target.value)} className={inputClass}>
           <option value="">Choose a plant</option>
@@ -537,11 +742,14 @@ const AddProductForm: React.FC<{
       </Field>
       <CheckFields
         draft={{ ...draft, location }}
+        today={today}
         onChange={(patch) => {
           if (patch.location !== undefined) setLocationTyped(true);
           setDraft((prev) => ({ ...prev, ...patch }));
         }}
-        onChangeStatus={(status) => setDraft((prev) => ({ ...prev, status }))}
+        onChangeStatus={(status) =>
+          setDraft((prev) => ({ ...prev, status, ...datesForStatus(status, prev, today) }))
+        }
       />
       <FormError message={error} />
       <div className="flex gap-2">

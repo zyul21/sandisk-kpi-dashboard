@@ -21,11 +21,15 @@ import {
   PRODUCT_CONDITIONS,
   checkTargets,
   computeTrackingKpis,
+  deliveryTiming,
   formatDateTime,
+  isLateNow,
   locationName,
   percentOf,
   summariseByDestination,
+  type TargetCheck,
 } from './productTracking';
+import { formatDate } from './dates';
 import { PRODUCT_CSV_TEMPLATE } from './productImport';
 
 export interface TrackingReportData {
@@ -33,7 +37,10 @@ export interface TrackingReportData {
   alerts: ProductAlert[];
   locations: TrackingLocation[];
   targets: TrackingTargets;
+  today: string;
 }
+
+const SAMPLE_DATA_NOTICE = 'Prototype with sample data. AI and mobile are not linked yet.';
 
 /** Today's local date for file names, for example 2026-12-29. */
 const fileDate = () => new Date().toLocaleDateString('en-CA');
@@ -76,7 +83,8 @@ export function exportExcelKpiReport(params: {
 
   // Production summary
   const summaryRows = [
-    { Metric: 'Generated Timestamp', Value: new Date().toLocaleString() },
+    { Metric: 'Notice', Value: SAMPLE_DATA_NOTICE },
+    { Metric: 'Generated Timestamp', Value: formatDateTime(new Date().toISOString()) },
     { Metric: 'Production Scope', Value: scopeLabel },
     { Metric: 'Active Batches', Value: overall.batchCount },
     { Metric: 'Total Units Produced', Value: overall.totalUnits },
@@ -162,45 +170,82 @@ export function exportExcelKpiReport(params: {
 }
 
 function appendTrackingSheets(wb: XLSX.WorkBook, tracking: TrackingReportData): void {
-  const { products, alerts, locations, targets } = tracking;
-  const kpis = computeTrackingKpis(products);
+  const { products, alerts, locations, targets, today } = tracking;
+  const kpis = computeTrackingKpis(products, locations, today);
   const nameOf = (id: string) => locationName(locations, id);
   const append = (rows: Record<string, string | number>[], sheetName: string) =>
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), sheetName);
 
   append(
     [
+      { Metric: 'Notice', Value: SAMPLE_DATA_NOTICE },
       { Metric: 'Total Products', Value: kpis.total },
       { Metric: 'Packed', Value: kpis.byStatus.Packed },
       { Metric: 'In Transit', Value: kpis.byStatus['In Transit'] },
       { Metric: 'Delivered', Value: kpis.byStatus.Delivered },
+      { Metric: 'Total Units', Value: kpis.units },
+      ...PRODUCT_CONDITIONS.flatMap((c) => [
+        { Metric: c, Value: kpis.byCondition[c] },
+        { Metric: `${c} Units`, Value: kpis.unitsByCondition[c] },
+      ]),
       ...checkTargets(kpis, targets).flatMap((c) => [
-        { Metric: c.condition, Value: kpis.byCondition[c.condition] },
-        { Metric: `${c.condition} %`, Value: c.actualPct ?? 'No data' },
+        { Metric: `${c.measure} %`, Value: c.actualPct ?? 'No data' },
         {
-          Metric: `${c.condition} % ${c.condition === 'Good' ? 'target (at least)' : 'limit (no more than)'}`,
+          Metric: `${c.measure} % ${c.atLeast ? 'target (at least)' : 'limit (no more than)'}`,
           Value: c.limitPct,
         },
       ]),
+      { Metric: 'Average Delivery Days', Value: kpis.averageDays ?? 'No data' },
+      { Metric: 'Arrived Late', Value: kpis.arrivedLate },
+      { Metric: 'Late Now (still in transit)', Value: kpis.lateNow },
       { Metric: 'Open Product Alerts', Value: alerts.filter((a) => a.status !== 'CLOSED').length },
     ],
     'Tracking_Summary'
   );
 
   append(
-    products.map((p) => ({
-      Product_ID: p.id,
-      Product_Name: p.name,
-      Sent_From: nameOf(p.originId),
-      Sent_To: nameOf(p.destinationId),
-      Status: p.events[0].status,
-      Condition: p.events[0].condition,
-      Current_Location: p.events[0].location,
-      Last_Checked: formatDateTime(p.events[0].at),
-      Checked_By: p.events[0].by,
-      Note: p.events[0].note,
-    })),
+    products.map((p) => {
+      const { days, normalDays, late } = deliveryTiming(p, locations, today);
+      return {
+        Product_ID: p.id,
+        Product_Name: p.name,
+        Quantity: p.quantity,
+        Shipment_No: p.shipmentNo,
+        Sent_From: nameOf(p.originId),
+        Sent_To: nameOf(p.destinationId),
+        Shipped_Date: p.shippedDate ?? '',
+        Delivered_Date: p.deliveredDate ?? '',
+        Days: days ?? '',
+        Normal_Days: normalDays ?? '',
+        Late: late ? 'Yes' : 'No',
+        Status: p.events[0].status,
+        Condition: p.events[0].condition,
+        Problem_Type: p.issueType,
+        Current_Location: p.events[0].location,
+        Last_Checked: formatDateTime(p.events[0].at),
+        Checked_By: p.events[0].by,
+        Note: p.events[0].note,
+      };
+    }),
     'Products'
+  );
+
+  append(
+    summariseByDestination(products, locations, today).map((d) => ({
+      Destination: d.name,
+      Total: d.kpis.total,
+      Units: d.kpis.units,
+      Delivered: d.kpis.byStatus.Delivered,
+      Good: d.kpis.byCondition.Good,
+      Damaged: d.kpis.byCondition.Damaged,
+      Missing: d.kpis.byCondition.Missing,
+      On_Time_Pct: d.kpis.onTimePct ?? 'No data',
+      Average_Days: d.kpis.averageDays ?? 'No data',
+      Normal_Days: d.normalDays ?? 'Not set',
+      Arrived_Late: d.kpis.arrivedLate,
+      Late_Now: d.kpis.lateNow,
+    })),
+    'Destinations'
   );
 
   append(
@@ -213,6 +258,7 @@ function appendTrackingSheets(wb: XLSX.WorkBook, tracking: TrackingReportData): 
         Location: e.location,
         Checked_By: e.by,
         Source: e.source,
+        Changes: e.changes.join('; '),
         Note: e.note,
       }))
     ),
@@ -236,16 +282,19 @@ function appendTrackingSheets(wb: XLSX.WorkBook, tracking: TrackingReportData): 
   );
 }
 
-/** The standard PDF fonts only have Western European letters, so other symbols are replaced. */
+/** Symbols outside basic Western text that the standard PDF font can still print. */
+const EXTRA_PDF_SYMBOLS = '€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ';
+
+/** The standard PDF font has no other symbols or scripts, so those are replaced. */
 function pdfText(text: string): string {
-  return text
+  const readable = text
     .replaceAll('≤', '<=')
     .replaceAll('≥', '>=')
     .replaceAll('→', '->')
-    .replace(/[–—]/g, '-')
-    .replace(/[‘’]/g, "'")
-    .replace(/[“”]/g, '"')
-    .replace(/[^\n\x20-\x7E\xA0-\xFF]/gu, '?');
+    .replace(/[\t\u2009\u202F]/g, ' ');
+  return Array.from(readable, (char) =>
+    /[\n\x20-\x7E\xA0-\xFF]/.test(char) || EXTRA_PDF_SYMBOLS.includes(char) ? char : '?'
+  ).join('');
 }
 
 export function exportPdfKpiReport(params: {
@@ -262,6 +311,8 @@ export function exportPdfKpiReport(params: {
 
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   let y = 38;
+  let hasReplacedText = false;
+  let sectionNumber = 0;
 
   /** Adds a numbered heading and a table, and starts a new page when there is little room left. */
   const addSection = (
@@ -276,7 +327,8 @@ export function exportPdfKpiReport(params: {
     }
     doc.setTextColor(15, 23, 42);
     doc.setFontSize(12);
-    doc.text(title, 14, y);
+    sectionNumber += 1;
+    doc.text(`${sectionNumber}. ${title}`, 14, y);
     autoTable(doc, {
       startY: y + 4,
       head: [head],
@@ -285,7 +337,9 @@ export function exportPdfKpiReport(params: {
       ...options,
       styles: { fontSize: 8.5, ...options.styles },
       didParseCell: ({ cell }) => {
-        cell.text = cell.text.map(pdfText);
+        const printed = cell.text.map(pdfText);
+        hasReplacedText ||= printed.join('').split('?').length > cell.text.join('').split('?').length;
+        cell.text = printed;
       },
     });
     y = (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 10;
@@ -298,12 +352,20 @@ export function exportPdfKpiReport(params: {
   doc.setFontSize(16);
   doc.text('SanDisk Centralized KPI Report', 14, 13);
   doc.setFontSize(9.5);
-  doc.text(`Generated: ${new Date().toLocaleString()}   |   SWE4949A`, 14, 21);
+  doc.text(
+    `Generated: ${formatDateTime(new Date().toISOString())}   |   ${SAMPLE_DATA_NOTICE}`,
+    14,
+    21
+  );
 
   // Product tracking
-  const { products, locations, targets } = tracking;
-  const kpis = computeTrackingKpis(products);
-  const checks = checkTargets(kpis, targets);
+  const { products, locations, targets, today } = tracking;
+  const kpis = computeTrackingKpis(products, locations, today);
+  const targetText = (measure: TargetCheck['measure']) => {
+    const check = checkTargets(kpis, targets).find((c) => c.measure === measure) as TargetCheck;
+    const result = check.actualPct === null ? '' : check.met ? ' (met)' : ' (not met)';
+    return `${check.atLeast ? '≥' : '≤'} ${check.limitPct}%${result}`;
+  };
   const nameOf = (id: string) => locationName(locations, id);
   const withPct = (count: number, total: number) => {
     const pct = percentOf(count, total);
@@ -311,7 +373,7 @@ export function exportPdfKpiReport(params: {
   };
 
   addSection(
-    '1. Product Tracking Summary',
+    'Product Tracking Summary',
     ['Total', 'Packed', 'In Transit', 'Delivered', ...PRODUCT_CONDITIONS],
     [
       [
@@ -322,31 +384,77 @@ export function exportPdfKpiReport(params: {
         ...PRODUCT_CONDITIONS.map((c) => withPct(kpis.byCondition[c], kpis.total)),
       ],
       [
-        { content: 'Target or limit', colSpan: 4 },
-        ...checks.map(
-          (c) =>
-            `${c.condition === 'Good' ? '≥' : '≤'} ${c.limitPct}%${
-              c.actualPct === null ? '' : c.met ? ' (met)' : ' (not met)'
-            }`
-        ),
+        `${kpis.units.toLocaleString()} units`,
+        '',
+        '',
+        '',
+        ...PRODUCT_CONDITIONS.map((c) => `${kpis.unitsByCondition[c].toLocaleString()} units`),
+      ],
+      [{ content: 'Target or limit', colSpan: 4 }, ...PRODUCT_CONDITIONS.map(targetText)],
+    ],
+    { styles: { halign: 'center' } }
+  );
+
+  addSection(
+    'Delivery Time',
+    ['On Time', 'On-Time Target', 'Average Days', 'Arrived Late', 'Late Now (in transit)'],
+    [
+      [
+        kpis.onTimePct === null ? 'No data' : `${kpis.onTimePct}%`,
+        targetText('On time'),
+        `${kpis.averageDays ?? 'No data'}`,
+        `${kpis.arrivedLate}`,
+        `${kpis.lateNow}`,
       ],
     ],
     { styles: { halign: 'center' } }
   );
 
   addSection(
-    '2. Product Condition by Destination',
-    ['Destination', 'Total', 'Delivered', ...PRODUCT_CONDITIONS],
-    summariseByDestination(products, locations).map((d) => [
+    'Results by Destination',
+    [
+      'Destination',
+      'Total',
+      'Delivered',
+      ...PRODUCT_CONDITIONS,
+      'On Time',
+      'Avg Days',
+      'Normal Days',
+      'Late',
+    ],
+    summariseByDestination(products, locations, today).map((d) => [
       d.name,
       `${d.kpis.total}`,
       `${d.kpis.byStatus.Delivered}`,
       ...PRODUCT_CONDITIONS.map((c) => `${d.kpis.byCondition[c]}`),
+      d.kpis.onTimePct === null ? '-' : `${d.kpis.onTimePct}%`,
+      `${d.kpis.averageDays ?? '-'}`,
+      `${d.normalDays ?? '-'}`,
+      `${d.kpis.arrivedLate + d.kpis.lateNow}`,
     ])
   );
 
   addSection(
-    '3. Open Product Alerts',
+    'Late Products Still in Transit',
+    ['Product', 'Shipment', 'Units', 'Route', 'Shipped', 'Days (Normal)', 'Last Seen'],
+    products
+      .filter((p) => isLateNow(p, locations, today))
+      .map((p) => {
+        const { days, normalDays } = deliveryTiming(p, locations, today);
+        return [
+          p.id,
+          p.shipmentNo || '-',
+          p.quantity.toLocaleString(),
+          `${nameOf(p.originId)} → ${nameOf(p.destinationId)}`,
+          p.shippedDate ? formatDate(p.shippedDate) : '-',
+          `${days} (${normalDays})`,
+          p.events[0].location,
+        ];
+      })
+  );
+
+  addSection(
+    'Open Product Alerts',
     ['Product', 'Type', 'Route', 'Alert Status', 'Last Entry'],
     tracking.alerts
       .filter((a) => a.status !== 'CLOSED')
@@ -366,7 +474,7 @@ export function exportPdfKpiReport(params: {
 
   // Factory production
   addSection(
-    `4. Production KPI Summary (${pdfText(scopeLabel)})`,
+    `Production KPI Summary (${pdfText(scopeLabel)})`,
     ['Yield %', 'Defect Rate %', 'FG Blocked Count', 'Avg OEE %', 'Total Units', 'Data Quality Score'],
     [
       [
@@ -382,8 +490,8 @@ export function exportPdfKpiReport(params: {
   );
 
   addSection(
-    '5. Production Line Performance',
-    ['Plant', 'Line', 'Batches', 'Yield %', 'Defect Rate', 'FG Blocked', 'AI Risk'],
+    'Production Line Performance',
+    ['Plant', 'Line', 'Batches', 'Yield %', 'Defect Rate', 'FG Blocked', 'Risk Score'],
     lines.map((line) => {
       const plantName = plants.find((p) => p.id === line.plantId)?.name ?? line.plantId;
       const s = computeKpiSummary(batches.filter((b) => b.lineId === line.id));
@@ -401,13 +509,10 @@ export function exportPdfKpiReport(params: {
   );
 
   addSection(
-    '6. Active Production Alerts',
+    'Active Production Alerts',
     ['Severity', 'Line / Batch', 'Metric', 'Value vs Limit', 'Recommended Action'],
     alerts
-      .filter(
-        (a) =>
-          a.status !== 'RESOLVED' && (!a.batchId || batches.some((b) => b.id === a.batchId))
-      )
+      .filter((a) => a.status !== 'RESOLVED')
       .map((a) => [
         a.severity,
         `${a.lineId}${a.batchId ? ` / ${a.batchId}` : ''}`,
@@ -417,6 +522,20 @@ export function exportPdfKpiReport(params: {
       ]),
     { columnStyles: { 4: { cellWidth: 72 } } }
   );
+
+  if (hasReplacedText) {
+    if (y > 285) {
+      doc.addPage();
+      y = 20;
+    }
+    doc.setTextColor(15, 23, 42);
+    doc.setFontSize(9);
+    doc.text(
+      'Some characters cannot be shown in this PDF and appear as "?". The Excel report shows them in full.',
+      14,
+      y
+    );
+  }
 
   doc.save(`SanDisk_KPI_Report_${fileDate()}.pdf`);
 }

@@ -1,18 +1,21 @@
 import React, { useRef, useState } from 'react';
-import { CheckCircle2, Download, PackagePlus, TriangleAlert, Upload } from 'lucide-react';
+import { ArrowRight, CheckCircle2, Download, PackagePlus, TriangleAlert, Upload } from 'lucide-react';
 import type { ProductImportResult } from '../types/tracking';
 import { downloadProductCsvTemplate } from '../utils/exporters';
+import { OPTIONAL_COLUMNS, REQUIRED_COLUMNS } from '../utils/productImport';
 
 interface ProductUploadProps {
   canUpload: boolean;
   lastResult: ProductImportResult | null;
   onUploadFile: (file: File) => Promise<void>;
+  onShowDashboard: () => void;
 }
 
 export const ProductUpload: React.FC<ProductUploadProps> = ({
   canUpload,
   lastResult,
   onUploadFile,
+  onShowDashboard,
 }) => {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -69,8 +72,13 @@ export const ProductUpload: React.FC<ProductUploadProps> = ({
               Drop a CSV or Excel file here, or click to choose one
             </span>
             <span className="block text-[11px] text-slate-500 mt-1">
-              Needed columns: product_id, product_name, sent_from, sent_to, status, condition.
-              Optional: location, checked_by, note
+              Needed columns: {REQUIRED_COLUMNS.join(', ')}
+            </span>
+            <span className="block text-[11px] text-slate-500">
+              Optional: {OPTIONAL_COLUMNS.join(', ')}
+            </span>
+            <span className="block text-[11px] text-slate-500 mt-1">
+              The two dates decide the status. Leave a date empty when it has not happened yet.
             </span>
           </button>
           <input
@@ -88,13 +96,16 @@ export const ProductUpload: React.FC<ProductUploadProps> = ({
         </p>
       )}
 
-      {lastResult && <UploadResult result={lastResult} />}
+      {lastResult && <UploadResult result={lastResult} onShowDashboard={onShowDashboard} />}
     </section>
   );
 };
 
-const UploadResult: React.FC<{ result: ProductImportResult }> = ({ result }) => {
-  const { fileName, added, updated, unchanged, rejected, fileError } = result;
+const UploadResult: React.FC<{ result: ProductImportResult; onShowDashboard: () => void }> = ({
+  result,
+  onShowDashboard,
+}) => {
+  const { fileName, added, updated, unchanged, rejected, ignoredColumns, fileError } = result;
   const accepted = added + updated + unchanged;
   const tone =
     fileError || accepted === 0
@@ -120,6 +131,18 @@ const UploadResult: React.FC<{ result: ProductImportResult }> = ({ result }) => 
             </li>
           ))}
         </ul>
+      )}
+      {ignoredColumns.length > 0 && (
+        <p className="mt-2 pl-6">Columns that were not used: {ignoredColumns.join(', ')}</p>
+      )}
+      {accepted > 0 && (
+        <button
+          onClick={onShowDashboard}
+          className="mt-3 ml-6 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-semibold bg-[#4A0E17] text-white hover:bg-[#33080F] cursor-pointer"
+        >
+          See the KPI Dashboard
+          <ArrowRight className="w-3.5 h-3.5" aria-hidden />
+        </button>
       )}
     </div>
   );

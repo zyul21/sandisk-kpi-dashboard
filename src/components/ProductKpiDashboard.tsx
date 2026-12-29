@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import {
   BarElement,
   CategoryScale,
@@ -8,10 +8,8 @@ import {
   Tooltip,
 } from 'chart.js';
 import { Bar } from 'react-chartjs-2';
-import { ArrowRight, CheckCircle2, SlidersHorizontal, TriangleAlert } from 'lucide-react';
+import { ArrowRight, CheckCircle2, PackagePlus, TriangleAlert } from 'lucide-react';
 import type {
-  DeliveryStatus,
-  ProductCondition,
   ProductFilters,
   TrackedProduct,
   TrackingLocation,
@@ -22,31 +20,90 @@ import {
   PRODUCT_CONDITIONS,
   checkTargets,
   computeTrackingKpis,
-  formatDateTime,
+  countIssues,
+  deliveryTiming,
+  filterProducts,
+  findProblemShipments,
+  isLateNow,
   locationName,
   percentOf,
   summariseByDestination,
+  NO_PRODUCT_FILTERS,
+  type DestinationSummary,
+  type ShipmentSummary,
   type TargetCheck,
 } from '../utils/productTracking';
-import { CONDITION_COLORS, ConditionBadge, STATUS_COLORS } from './TrackingBadges';
+import { addDays, formatDate } from '../utils/dates';
+import { DeliveryTrends } from './DeliveryTrends';
+import { KpiTargetsPanel, type NormalDays } from './KpiTargetsPanel';
+import {
+  CONDITION_COLORS,
+  ConditionBadge,
+  LATE_COLOR,
+  LateBadge,
+  STATUS_COLORS,
+} from './TrackingBadges';
 
 ChartJS.register(CategoryScale, LinearScale, BarElement, Tooltip, Legend);
+
+/** The dashboard counts products that were shipped between these dates. Empty means no limit. */
+export type ShippedRange = Pick<ProductFilters, 'shippedFrom' | 'shippedTo'>;
 
 interface ProductKpiDashboardProps {
   products: TrackedProduct[];
   locations: TrackingLocation[];
+  today: string;
+  range: ShippedRange;
+  onChangeRange: (range: ShippedRange) => void;
   targets: TrackingTargets;
   canSetTargets: boolean;
-  onSaveTargets: (targets: TrackingTargets) => void;
+  canUpload: boolean;
+  onSaveTargets: (targets: TrackingTargets, normalDays: NormalDays) => void;
   onShowProducts: (filters: Partial<ProductFilters>) => void;
   onOpenProduct: (productId: string) => void;
+  onGoToUpload: () => void;
 }
 
 const showPct = (pct: number | null) => (pct === null ? 'No data' : `${pct}%`);
+const showUnits = (units: number) => `${units.toLocaleString()} units`;
+const days = (n: number) => `${n} ${n === 1 ? 'day' : 'days'}`;
 
-export const ProductKpiDashboard: React.FC<ProductKpiDashboardProps> = ({
-  products,
+export const ProductKpiDashboard: React.FC<ProductKpiDashboardProps> = (props) =>
+  props.products.length === 0 ? (
+    <EmptyDashboard canUpload={props.canUpload} onGoToUpload={props.onGoToUpload} />
+  ) : (
+    <FilledDashboard {...props} />
+  );
+
+const EmptyDashboard: React.FC<{ canUpload: boolean; onGoToUpload: () => void }> = ({
+  canUpload,
+  onGoToUpload,
+}) => (
+  <section className="bg-white border border-slate-200 rounded-xl px-6 py-16 shadow-2xs text-center">
+    <PackagePlus className="w-9 h-9 mx-auto text-[#4A0E17]" aria-hidden />
+    <h2 className="mt-3 text-base font-bold text-slate-900">No products yet</h2>
+    <p className="mt-1 text-xs text-slate-600">
+      {canUpload
+        ? 'Upload your Excel file and this dashboard will fill in by itself.'
+        : 'An Engineer or System Admin needs to upload the Excel file first.'}
+    </p>
+    {canUpload && (
+      <button
+        onClick={onGoToUpload}
+        className="mt-4 px-4 py-2 rounded-lg text-xs font-semibold bg-[#4A0E17] text-white hover:bg-[#33080F] cursor-pointer"
+      >
+        Upload a file
+      </button>
+    )}
+  </section>
+);
+
+const FilledDashboard: React.FC<ProductKpiDashboardProps> = ({
+  products: allProducts,
   locations,
+  today,
+  range,
+  onChangeRange,
   targets,
   canSetTargets,
   onSaveTargets,
@@ -55,18 +112,35 @@ export const ProductKpiDashboard: React.FC<ProductKpiDashboardProps> = ({
 }) => {
   const [showTable, setShowTable] = useState(false);
 
-  const kpis = useMemo(() => computeTrackingKpis(products), [products]);
+  const products = useMemo(
+    () => filterProducts(allProducts, { ...NO_PRODUCT_FILTERS, ...range }, locations, today),
+    [allProducts, range, locations, today]
+  );
+  const kpis = useMemo(
+    () => computeTrackingKpis(products, locations, today),
+    [products, locations, today]
+  );
   const checks = useMemo(() => checkTargets(kpis, targets), [kpis, targets]);
   const destinations = useMemo(
-    () => summariseByDestination(products, locations),
-    [products, locations]
+    () => summariseByDestination(products, locations, today),
+    [products, locations, today]
   );
+  const problemShipments = useMemo(
+    () => findProblemShipments(products, locations, today),
+    [products, locations, today]
+  );
+  const issues = useMemo(() => countIssues(products), [products]);
   const needAttention = useMemo(
     () =>
       products
-        .filter((p) => p.events[0].condition !== 'Good')
-        .sort((a, b) => b.events[0].at.localeCompare(a.events[0].at)),
-    [products]
+        .filter((p) => p.events[0].condition !== 'Good' || isLateNow(p, locations, today))
+        .sort((a, b) => (b.shippedDate ?? '').localeCompare(a.shippedDate ?? '')),
+    [products, locations, today]
+  );
+  /** Opens the product list with the same dates as the dashboard. */
+  const showProducts = useCallback(
+    (filters: Partial<ProductFilters>) => onShowProducts({ ...range, ...filters }),
+    [onShowProducts, range]
   );
 
   const chartData = useMemo(
@@ -93,7 +167,7 @@ export const ProductKpiDashboard: React.FC<ProductKpiDashboardProps> = ({
       onClick: (_event: unknown, elements: { index: number; datasetIndex: number }[]) => {
         const hit = elements[0];
         if (!hit) return;
-        onShowProducts({
+        showProducts({
           destinationId: destinations[hit.index].id,
           condition: PRODUCT_CONDITIONS[hit.datasetIndex],
         });
@@ -119,33 +193,35 @@ export const ProductKpiDashboard: React.FC<ProductKpiDashboardProps> = ({
         },
       },
     }),
-    [destinations, onShowProducts]
+    [destinations, showProducts]
   );
 
-  const checkFor = (condition: ProductCondition) =>
-    checks.find((c) => c.condition === condition) as TargetCheck;
+  const checkFor = (measure: TargetCheck['measure']) =>
+    checks.find((c) => c.measure === measure) as TargetCheck;
 
   return (
     <div className="space-y-5">
-      {/* Main KPI cards */}
+      <DateFilter range={range} today={today} onChange={onChangeRange} />
+
+      {/* Status and condition */}
       <div className="grid grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6 gap-4">
         <KpiCard
           label="Total Products"
-          value={kpis.total}
-          detail={`${kpis.byStatus.Packed} packed, waiting to leave`}
-          onClick={() => onShowProducts({})}
+          value={kpis.total.toLocaleString()}
+          detail={`${showUnits(kpis.units)}. ${kpis.byStatus.Packed} packed, waiting to leave`}
+          onClick={() => showProducts({})}
         />
         <KpiCard
           label="Delivered"
-          value={kpis.byStatus.Delivered}
+          value={kpis.byStatus.Delivered.toLocaleString()}
           detail={`${kpis.deliveredGood} delivered in good condition`}
-          onClick={() => onShowProducts({ status: 'Delivered' })}
+          onClick={() => showProducts({ status: 'Delivered' })}
         />
         <KpiCard
           label="In Transit"
-          value={kpis.byStatus['In Transit']}
+          value={kpis.byStatus['In Transit'].toLocaleString()}
           detail={`${showPct(percentOf(kpis.byStatus['In Transit'], kpis.total))} of all products`}
-          onClick={() => onShowProducts({ status: 'In Transit' })}
+          onClick={() => showProducts({ status: 'In Transit' })}
         />
         {PRODUCT_CONDITIONS.map((condition) => {
           const check = checkFor(condition);
@@ -153,19 +229,43 @@ export const ProductKpiDashboard: React.FC<ProductKpiDashboardProps> = ({
             <KpiCard
               key={condition}
               label={condition}
-              value={kpis.byCondition[condition]}
-              detail={`${showPct(check.actualPct)} (${condition === 'Good' ? 'target at least' : 'limit'} ${check.limitPct}%)`}
+              value={kpis.byCondition[condition].toLocaleString()}
+              detail={`${showUnits(kpis.unitsByCondition[condition])}. ${showPct(check.actualPct)} of products (${check.atLeast ? 'target at least' : 'limit'} ${check.limitPct}%)`}
               color={CONDITION_COLORS[condition]}
               check={check}
-              onClick={() => onShowProducts({ condition })}
+              onClick={() => showProducts({ condition })}
             />
           );
         })}
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+      {/* Delivery time */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <KpiCard
+          label="On-Time Delivery"
+          value={showPct(kpis.onTimePct)}
+          detail={`${kpis.arrivedLate} arrived late (target at least ${targets.minOnTimePct}%)`}
+          check={checkFor('On time')}
+          onClick={() => showProducts({ status: 'Delivered', lateOnly: true })}
+        />
+        <KpiCard
+          label="Average Delivery Time"
+          value={kpis.averageDays === null ? 'No data' : days(kpis.averageDays)}
+          detail="From the shipped date to the delivered date"
+          onClick={() => showProducts({ status: 'Delivered' })}
+        />
+        <KpiCard
+          label="Late Now"
+          value={kpis.lateNow.toLocaleString()}
+          detail="Still in transit after the normal delivery days"
+          color={LATE_COLOR}
+          onClick={() => showProducts({ status: 'In Transit', lateOnly: true })}
+        />
+      </div>
+
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
         {/* Condition by destination */}
-        <section className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-5 shadow-2xs">
+        <section className="xl:col-span-7 bg-white border border-slate-200 rounded-xl p-5 shadow-2xs">
           <div className="flex items-start justify-between gap-3 mb-3">
             <div>
               <h2 className="text-sm font-bold text-slate-900">Product Condition by Destination</h2>
@@ -181,7 +281,7 @@ export const ProductKpiDashboard: React.FC<ProductKpiDashboardProps> = ({
             </button>
           </div>
           {destinations.length === 0 ? (
-            <EmptyNote text="No products yet." />
+            <EmptyNote text="No products in these dates." />
           ) : showTable ? (
             <div className="overflow-x-auto">
               <table className="w-full text-xs">
@@ -218,39 +318,34 @@ export const ProductKpiDashboard: React.FC<ProductKpiDashboardProps> = ({
           )}
         </section>
 
-        {/* Delivery status */}
-        <section className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-5 shadow-2xs">
-          <h2 className="text-sm font-bold text-slate-900">Delivery Status</h2>
-          <p className="text-xs text-slate-500">Where all products are now</p>
-          <div className="mt-5 space-y-5">
-            {DELIVERY_STATUSES.map((status) => (
-              <StatusBar
-                key={status}
-                status={status}
-                count={kpis.byStatus[status]}
-                total={kpis.total}
-                onClick={() => onShowProducts({ status })}
-              />
-            ))}
-          </div>
-        </section>
+        {/* Delivery time by destination */}
+        <DeliveryTimeTable
+          destinations={destinations}
+          onShowLate={(destinationId) => showProducts({ destinationId, lateOnly: true })}
+        />
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+      <DeliveryTrends products={products} locations={locations} today={today} />
+
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
         {/* Products that need attention */}
-        <section className="lg:col-span-7 bg-white border border-slate-200 rounded-xl shadow-2xs overflow-hidden">
+        <section className="xl:col-span-7 bg-white border border-slate-200 rounded-xl shadow-2xs overflow-hidden">
           <div className="px-5 py-3.5 border-b border-slate-200">
             <h2 className="text-sm font-bold text-slate-900">
               Needs Attention ({needAttention.length})
             </h2>
-            <p className="text-xs text-slate-500">Products that are damaged or missing now</p>
+            <p className="text-xs text-slate-500">
+              Products that are damaged, missing, or late and not arrived
+            </p>
           </div>
           {needAttention.length === 0 ? (
-            <EmptyNote text="No damaged or missing products." />
+            <EmptyNote text="No damaged, missing or late products." />
           ) : (
-            <ul className="divide-y divide-slate-100 max-h-96 overflow-y-auto">
+            <ul className="divide-y divide-slate-100 max-h-[810px] overflow-y-auto">
               {needAttention.map((p) => {
                 const now = p.events[0];
+                const timing = deliveryTiming(p, locations, today);
+                const lateNow = timing.late && !p.deliveredDate;
                 return (
                   <li key={p.id}>
                     <button
@@ -262,15 +357,28 @@ export const ProductKpiDashboard: React.FC<ProductKpiDashboardProps> = ({
                           <span className="text-xs font-bold font-mono-num text-slate-900">
                             {p.id}
                           </span>
-                          <ConditionBadge condition={now.condition} />
+                          {now.condition !== 'Good' && <ConditionBadge condition={now.condition} />}
+                          {lateNow && <LateBadge />}
                           <span className="text-[11px] text-slate-500">
                             {locationName(locations, p.originId)} →{' '}
                             {locationName(locations, p.destinationId)}
                           </span>
                         </div>
-                        <p className="mt-1 text-xs text-slate-700">{now.note || 'No note.'}</p>
+                        {lateNow && timing.days !== null && (
+                          <p className="mt-1 text-xs text-slate-700">
+                            Shipped {days(timing.days)} ago. Normal is {timing.normalDays}.
+                          </p>
+                        )}
+                        {now.note && <p className="mt-1 text-xs text-slate-700">{now.note}</p>}
                         <p className="mt-0.5 text-[11px] text-slate-500">
-                          {now.location} · {now.by} · {formatDateTime(now.at)}
+                          {[
+                            p.shipmentNo,
+                            showUnits(p.quantity),
+                            p.shippedDate && `Shipped ${formatDate(p.shippedDate)}`,
+                            `Last seen: ${now.location}`,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
                         </p>
                       </div>
                       <ArrowRight className="w-4 h-4 text-slate-400 shrink-0 mt-1" aria-hidden />
@@ -282,16 +390,224 @@ export const ProductKpiDashboard: React.FC<ProductKpiDashboardProps> = ({
           )}
         </section>
 
-        <TargetsPanel
-          key={`${targets.minGoodPct}-${targets.maxDamagedPct}-${targets.maxMissingPct}`}
-          targets={targets}
-          canEdit={canSetTargets}
-          onSave={onSaveTargets}
-        />
+        <div className="xl:col-span-5 space-y-5">
+          <ShipmentsToCheck
+            shipments={problemShipments}
+            locations={locations}
+            onOpen={(shipmentNo) => onShowProducts({ search: shipmentNo })}
+          />
+
+          <section className="bg-white border border-slate-200 rounded-xl p-5 shadow-2xs">
+            <h2 className="text-sm font-bold text-slate-900">Problem Types</h2>
+            <p className="text-xs text-slate-500">What was wrong with damaged or missing products</p>
+            {issues.length === 0 ? (
+              <EmptyNote text="No problems recorded." />
+            ) : (
+              <div className="mt-4 space-y-4">
+                {issues.map(({ issue, count }) => (
+                  <ShareBar
+                    key={issue}
+                    label={issue}
+                    count={count}
+                    total={kpis.byCondition.Damaged + kpis.byCondition.Missing}
+                    color="#A8433F"
+                    onClick={() => showProducts({ issueType: issue })}
+                  />
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="bg-white border border-slate-200 rounded-xl p-5 shadow-2xs">
+            <h2 className="text-sm font-bold text-slate-900">Delivery Status</h2>
+            <p className="text-xs text-slate-500">Where all products are now</p>
+            <div className="mt-4 space-y-4">
+              {DELIVERY_STATUSES.map((status) => (
+                <ShareBar
+                  key={status}
+                  label={status}
+                  count={kpis.byStatus[status]}
+                  total={kpis.total}
+                  color={STATUS_COLORS[status]}
+                  onClick={() => showProducts({ status })}
+                />
+              ))}
+            </div>
+          </section>
+        </div>
       </div>
+
+      <KpiTargetsPanel
+        key={JSON.stringify([targets, locations])}
+        targets={targets}
+        locations={locations}
+        canEdit={canSetTargets}
+        onSave={onSaveTargets}
+      />
     </div>
   );
 };
+
+const DateFilter: React.FC<{
+  range: ShippedRange;
+  today: string;
+  onChange: (range: ShippedRange) => void;
+}> = ({ range, today, onChange }) => {
+  const choices: { label: string; range: ShippedRange }[] = [
+    { label: 'All dates', range: { shippedFrom: '', shippedTo: '' } },
+    { label: 'Last 30 days', range: { shippedFrom: addDays(today, -29), shippedTo: today } },
+    { label: 'Last 7 days', range: { shippedFrom: addDays(today, -6), shippedTo: today } },
+  ];
+  const filtered = range.shippedFrom !== '' || range.shippedTo !== '';
+
+  return (
+    <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 shadow-2xs flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-slate-700">
+      <div className="flex gap-1.5">
+        {choices.map((choice) => {
+          const active =
+            choice.range.shippedFrom === range.shippedFrom &&
+            choice.range.shippedTo === range.shippedTo;
+          return (
+            <button
+              key={choice.label}
+              aria-pressed={active}
+              onClick={() => onChange(choice.range)}
+              className={`px-3 py-1.5 rounded-lg font-semibold border cursor-pointer ${
+                active
+                  ? 'bg-[#4A0E17] border-[#4A0E17] text-white'
+                  : 'border-slate-300 text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              {choice.label}
+            </button>
+          );
+        })}
+      </div>
+      <label className="flex items-center gap-2">
+        Shipped from
+        <input
+          type="date"
+          value={range.shippedFrom}
+          onChange={(e) => onChange({ ...range, shippedFrom: e.target.value })}
+          className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white"
+        />
+      </label>
+      <label className="flex items-center gap-2">
+        to
+        <input
+          type="date"
+          aria-label="Shipped to"
+          value={range.shippedTo}
+          onChange={(e) => onChange({ ...range, shippedTo: e.target.value })}
+          className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white"
+        />
+      </label>
+      {filtered && (
+        <span className="text-slate-500">Packed products are not counted, because they have no shipped date.</span>
+      )}
+    </div>
+  );
+};
+
+const DeliveryTimeTable: React.FC<{
+  destinations: DestinationSummary[];
+  onShowLate: (destinationId: string) => void;
+}> = ({ destinations, onShowLate }) => (
+  <section className="xl:col-span-5 bg-white border border-slate-200 rounded-xl p-5 shadow-2xs">
+    <h2 className="text-sm font-bold text-slate-900">Delivery Time by Destination</h2>
+    <p className="text-xs text-slate-500">Click a late number to see its products</p>
+    {destinations.length === 0 ? (
+      <EmptyNote text="No products in these dates." />
+    ) : (
+      <div className="mt-3 overflow-x-auto">
+        <table className="w-full text-xs">
+          <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
+            <tr>
+              <th className="text-left font-semibold py-2.5 px-3">Destination</th>
+              <th className="text-right font-semibold py-2.5 px-3">On time</th>
+              <th className="text-right font-semibold py-2.5 px-3">Average days</th>
+              <th className="text-right font-semibold py-2.5 px-3">Normal days</th>
+              <th className="text-right font-semibold py-2.5 px-3">Late</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {destinations.map(({ id, name, normalDays, kpis }) => {
+              const late = kpis.arrivedLate + kpis.lateNow;
+              return (
+                <tr key={id}>
+                  <td className="py-2.5 px-3 font-medium text-slate-800">{name}</td>
+                  <td className="py-2.5 px-3 text-right font-mono-num">{showPct(kpis.onTimePct)}</td>
+                  <td className="py-2.5 px-3 text-right font-mono-num">{kpis.averageDays ?? '-'}</td>
+                  <td className="py-2.5 px-3 text-right font-mono-num">{normalDays ?? 'Not set'}</td>
+                  <td className="py-2.5 px-3 text-right font-mono-num">
+                    {late === 0 ? (
+                      0
+                    ) : (
+                      <button
+                        onClick={() => onShowLate(id)}
+                        aria-label={`Show ${late} late products to ${name}`}
+                        className="font-bold text-indigo-800 underline cursor-pointer"
+                      >
+                        {late}
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    )}
+  </section>
+);
+
+const ShipmentsToCheck: React.FC<{
+  shipments: ShipmentSummary[];
+  locations: TrackingLocation[];
+  onOpen: (shipmentNo: string) => void;
+}> = ({ shipments, locations, onOpen }) => (
+  <section className="bg-white border border-slate-200 rounded-xl shadow-2xs overflow-hidden">
+    <div className="px-5 py-3.5 border-b border-slate-200">
+      <h2 className="text-sm font-bold text-slate-900">Shipments to Check ({shipments.length})</h2>
+      <p className="text-xs text-slate-500">Two or more products have a problem</p>
+    </div>
+    {shipments.length === 0 ? (
+      <EmptyNote text="No shipment has more than one problem." />
+    ) : (
+      <ul className="divide-y divide-slate-100 max-h-72 overflow-y-auto">
+        {shipments.map(({ shipmentNo, products, damaged, missing, lateNow, affected }) => (
+          <li key={shipmentNo}>
+            <button
+              onClick={() => onOpen(shipmentNo)}
+              className="w-full text-left px-5 py-3 hover:bg-slate-50 cursor-pointer flex items-start justify-between gap-3"
+            >
+              <span className="text-xs">
+                <span className="block">
+                  <span className="font-bold font-mono-num text-slate-900">{shipmentNo}</span>{' '}
+                  <span className="text-slate-500">
+                    to {locationName(locations, products[0].destinationId)}
+                  </span>
+                </span>
+                <span className="block mt-0.5 text-slate-700">
+                  {affected} of {products.length} products:{' '}
+                  {[
+                    damaged && `${damaged} damaged`,
+                    missing && `${missing} missing`,
+                    lateNow && `${lateNow} late`,
+                  ]
+                    .filter(Boolean)
+                    .join(', ')}
+                </span>
+              </span>
+              <ArrowRight className="w-4 h-4 text-slate-400 shrink-0 mt-1" aria-hidden />
+            </button>
+          </li>
+        ))}
+      </ul>
+    )}
+  </section>
+);
 
 const EmptyNote: React.FC<{ text: string }> = ({ text }) => (
   <p className="px-5 py-8 text-center text-xs text-slate-500">{text}</p>
@@ -299,7 +615,7 @@ const EmptyNote: React.FC<{ text: string }> = ({ text }) => (
 
 const KpiCard: React.FC<{
   label: string;
-  value: number;
+  value: string;
   detail: string;
   color?: string;
   check?: TargetCheck;
@@ -316,7 +632,7 @@ const KpiCard: React.FC<{
       {label}
     </span>
     <span className="mt-2 text-3xl font-bold font-mono-num text-slate-900">
-      {value.toLocaleString()}
+      {value}
     </span>
     <span className="mt-1 text-[11px] text-slate-500">{detail}</span>
     {check && check.actualPct !== null && (
@@ -330,7 +646,7 @@ const KpiCard: React.FC<{
         ) : (
           <TriangleAlert className="w-3.5 h-3.5" aria-hidden />
         )}
-        {check.condition === 'Good'
+        {check.atLeast
           ? check.met
             ? 'Meets target'
             : 'Below target'
@@ -342,111 +658,29 @@ const KpiCard: React.FC<{
   </button>
 );
 
-const StatusBar: React.FC<{
-  status: DeliveryStatus;
+/** One row with a count, its share of the total and a bar. */
+const ShareBar: React.FC<{
+  label: string;
   count: number;
   total: number;
+  color: string;
   onClick: () => void;
-}> = ({ status, count, total, onClick }) => {
+}> = ({ label, count, total, color, onClick }) => {
   const pct = percentOf(count, total);
   return (
     <button onClick={onClick} className="w-full text-left cursor-pointer group">
       <span className="flex items-baseline justify-between text-xs">
-        <span className="font-semibold text-slate-700 group-hover:underline">{status}</span>
+        <span className="font-semibold text-slate-700 group-hover:underline">{label}</span>
         <span className="text-slate-500">
-          <strong className="font-mono-num text-sm text-slate-900">{count}</strong>{' '}
-          ({showPct(pct)})
+          <strong className="font-mono-num text-sm text-slate-900">{count}</strong> ({showPct(pct)})
         </span>
       </span>
       <span className="mt-1.5 block h-3 rounded bg-slate-100">
         <span
           className="block h-3 rounded"
-          style={{ width: `${pct ?? 0}%`, backgroundColor: STATUS_COLORS[status] }}
+          style={{ width: `${pct ?? 0}%`, backgroundColor: color }}
         />
       </span>
     </button>
-  );
-};
-
-const TARGET_FIELDS: { key: keyof TrackingTargets; label: string }[] = [
-  { key: 'minGoodPct', label: 'Good: at least' },
-  { key: 'maxDamagedPct', label: 'Damaged: no more than' },
-  { key: 'maxMissingPct', label: 'Missing: no more than' },
-];
-
-const TargetsPanel: React.FC<{
-  targets: TrackingTargets;
-  canEdit: boolean;
-  onSave: (targets: TrackingTargets) => void;
-}> = ({ targets, canEdit, onSave }) => {
-  const [draft, setDraft] = useState<Record<keyof TrackingTargets, string>>({
-    minGoodPct: String(targets.minGoodPct),
-    maxDamagedPct: String(targets.maxDamagedPct),
-    maxMissingPct: String(targets.maxMissingPct),
-  });
-  const isValid = (text: string) =>
-    text.trim() !== '' && Number(text) >= 0 && Number(text) <= 100;
-  const allValid = TARGET_FIELDS.every(({ key }) => isValid(draft[key]));
-  const changed = TARGET_FIELDS.some(({ key }) => Number(draft[key]) !== targets[key]);
-
-  return (
-    <form
-      onSubmit={(e) => {
-        e.preventDefault();
-        if (!allValid) return;
-        onSave({
-          minGoodPct: Number(draft.minGoodPct),
-          maxDamagedPct: Number(draft.maxDamagedPct),
-          maxMissingPct: Number(draft.maxMissingPct),
-        });
-      }}
-      className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-5 shadow-2xs"
-    >
-      <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
-        <SlidersHorizontal className="w-4 h-4 text-[#E1251B]" aria-hidden />
-        KPI Targets and Limits
-      </h2>
-      <p className="text-xs text-slate-500">
-        {canEdit
-          ? 'The KPI cards use these numbers.'
-          : 'The KPI cards use these numbers. Only a Manager can change them.'}
-      </p>
-      <div className="mt-4 space-y-3">
-        {TARGET_FIELDS.map(({ key, label }) => (
-          <label key={key} className="flex items-center justify-between gap-3 text-xs text-slate-700">
-            {label}
-            <span className="flex items-center gap-1.5">
-              <input
-                type="number"
-                min={0}
-                max={100}
-                step="any"
-                value={draft[key]}
-                disabled={!canEdit}
-                onChange={(e) => setDraft((prev) => ({ ...prev, [key]: e.target.value }))}
-                className="w-20 text-right font-mono-num text-xs px-2 py-1.5 rounded-lg border border-slate-300 focus:outline-none focus:border-[#4A0E17] disabled:bg-slate-50 disabled:text-slate-600"
-              />
-              %
-            </span>
-          </label>
-        ))}
-      </div>
-      {canEdit && (
-        <>
-          {!allValid && (
-            <p role="alert" className="mt-3 text-xs text-red-700">
-              Enter numbers from 0 to 100.
-            </p>
-          )}
-          <button
-            type="submit"
-            disabled={!allValid || !changed}
-            className="mt-4 px-4 py-2 rounded-lg text-xs font-semibold bg-[#4A0E17] text-white hover:bg-[#33080F] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-          >
-            Save targets
-          </button>
-        </>
-      )}
-    </form>
   );
 };

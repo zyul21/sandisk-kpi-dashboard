@@ -3,6 +3,7 @@ import { MapPin, UserPlus, Users } from 'lucide-react';
 import type { UserRole } from '../types/kpi';
 import type { AppUser, TrackingLocation } from '../types/tracking';
 import { USER_ROLES } from '../utils/permissions';
+import { simplifyName } from '../utils/productTracking';
 
 interface UsersAndLocationsProps {
   users: AppUser[];
@@ -19,7 +20,7 @@ const inputClass =
 const addButton =
   'px-4 py-2 rounded-lg text-xs font-semibold bg-[#4A0E17] text-white hover:bg-[#33080F] cursor-pointer';
 
-const sameName = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
+const sameName = (a: string, b: string) => simplifyName(a) === simplifyName(b);
 
 export const UsersAndLocations: React.FC<UsersAndLocationsProps> = ({
   users,

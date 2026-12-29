@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { BellRing } from 'lucide-react';
+import { ArrowRight, BellRing } from 'lucide-react';
 import type { ProductAlert, TrackedProduct, TrackingLocation } from '../types/tracking';
 import { formatDateTime, locationName, type TargetCheck } from '../utils/productTracking';
 import { ConditionBadge } from './TrackingBadges';
@@ -9,10 +9,13 @@ interface ProductAlertsProps {
   products: TrackedProduct[];
   locations: TrackingLocation[];
   targetChecks: TargetCheck[];
+  /** Products that are late and still in transit. */
+  lateNowCount: number;
   canAcknowledge: boolean;
   canClose: boolean;
   onUpdateAlert: (alertId: string, status: 'ACKNOWLEDGED' | 'CLOSED', note: string) => void;
   onOpenProduct: (productId: string) => void;
+  onShowLateNow: () => void;
 }
 
 const STATUS_STYLE: Record<ProductAlert['status'], string> = {
@@ -26,10 +29,12 @@ export const ProductAlerts: React.FC<ProductAlertsProps> = ({
   products,
   locations,
   targetChecks,
+  lateNowCount,
   canAcknowledge,
   canClose,
   onUpdateAlert,
   onOpenProduct,
+  onShowLateNow,
 }) => {
   const [showClosed, setShowClosed] = useState(false);
   const visible = alerts.filter((a) => showClosed || a.status !== 'CLOSED');
@@ -62,14 +67,35 @@ export const ProductAlerts: React.FC<ProductAlertsProps> = ({
       {missedTargets.length > 0 && (
         <ul className="px-5 py-3 bg-red-50 border-b border-red-200 text-xs text-red-900 space-y-0.5">
           {missedTargets.map((c) => (
-            <li key={c.condition}>
-              <strong>{c.condition} products are at {c.actualPct}%.</strong>{' '}
-              {c.condition === 'Good'
-                ? `The target is at least ${c.limitPct}%.`
-                : `The limit is ${c.limitPct}%.`}
+            <li key={c.measure}>
+              <strong>
+                {c.measure === 'On time' ? 'On-time deliveries' : `${c.measure} products`} are at{' '}
+                {c.actualPct}%.
+              </strong>{' '}
+              {c.atLeast ? `The target is at least ${c.limitPct}%.` : `The limit is ${c.limitPct}%.`}
             </li>
           ))}
         </ul>
+      )}
+
+      {lateNowCount > 0 && (
+        <div className="px-5 py-3 bg-indigo-50 border-b border-indigo-200 text-xs text-indigo-950 flex flex-wrap items-center justify-between gap-2">
+          <span>
+            <strong>
+              {lateNowCount === 1
+                ? '1 product is late and has not arrived.'
+                : `${lateNowCount} products are late and have not arrived.`}
+            </strong>{' '}
+            Checked from the shipped date and the normal delivery days.
+          </span>
+          <button
+            onClick={onShowLateNow}
+            className="inline-flex items-center gap-1 font-semibold hover:underline cursor-pointer"
+          >
+            Show late products
+            <ArrowRight className="w-3.5 h-3.5" aria-hidden />
+          </button>
+        </div>
       )}
 
       {visible.length === 0 ? (

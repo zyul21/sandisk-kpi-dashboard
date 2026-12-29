@@ -23,11 +23,11 @@ interface TopBarProps {
 const TAB_TITLES: Record<NavTab, { title: string; desc: string }> = {
   'tracking-kpi': {
     title: 'KPI Dashboard',
-    desc: 'Where products are, and how many are good, damaged or missing',
+    desc: 'Where products are, whether they are on time, and how many are damaged or missing',
   },
   products: {
     title: 'Product Tracking',
-    desc: 'Find a product, see its movement history and update its status and condition',
+    desc: 'Find a product, see its dates and history, and update its status and condition',
   },
   users: {
     title: 'Users & Locations',

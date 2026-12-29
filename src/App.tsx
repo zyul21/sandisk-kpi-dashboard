@@ -7,7 +7,8 @@ import { DataIngestionQuality } from './components/DataIngestionQuality';
 import { AiInsightsChatbot } from './components/AiInsightsChatbot';
 import { AutomatedReportsAlerts } from './components/AutomatedReportsAlerts';
 import { SystemArchitectureRoi } from './components/SystemArchitectureRoi';
-import { ProductKpiDashboard } from './components/ProductKpiDashboard';
+import { ProductKpiDashboard, type ShippedRange } from './components/ProductKpiDashboard';
+import type { NormalDays } from './components/KpiTargetsPanel';
 import {
   ProductTracking,
   type NewProductInput,
@@ -28,7 +29,7 @@ import {
   LINES,
   PLANTS,
 } from './data/mockManufacturingData';
-import { INITIAL_LOCATIONS, INITIAL_TRACKING, INITIAL_USERS } from './data/mockTrackingData';
+import { INITIAL_LOCATIONS, INITIAL_USERS, NO_TRACKING } from './data/mockTrackingData';
 import type {
   DataErrorLog,
   DrillDownSelection,
@@ -63,7 +64,8 @@ import {
   computeTrackingKpis,
   updateProductAlert,
 } from './utils/productTracking';
-import { importProducts, readProductRows } from './utils/productImport';
+import { importProducts, readProductFile } from './utils/productImport';
+import { malaysianDate } from './utils/dates';
 
 /** Until there is a login page, the app opens as the sample Manager. */
 const FIRST_USER = INITIAL_USERS.find((u) => u.role === 'Manager') ?? INITIAL_USERS[0];
@@ -99,9 +101,10 @@ export const App: React.FC = () => {
   });
 
   // Product tracking
-  const [tracking, setTracking] = useState<TrackingState>(INITIAL_TRACKING);
+  const [tracking, setTracking] = useState<TrackingState>(NO_TRACKING);
   const [locations, setLocations] = useState<TrackingLocation[]>(INITIAL_LOCATIONS);
   const [targets, setTargets] = useState<TrackingTargets>(DEFAULT_TARGETS);
+  const [shippedRange, setShippedRange] = useState<ShippedRange>({ shippedFrom: '', shippedTo: '' });
   const [productFilters, setProductFilters] = useState<ProductFilters>(NO_PRODUCT_FILTERS);
   const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
   const [lastProductUpload, setLastProductUpload] = useState<ProductImportResult | null>(null);
@@ -117,10 +120,12 @@ export const App: React.FC = () => {
     trackingRef.current = tracking;
   }, [tracking]);
 
-  const targetChecks = useMemo(
-    () => checkTargets(computeTrackingKpis(tracking.products), targets),
-    [tracking.products, targets]
+  const today = malaysianDate();
+  const trackingKpis = useMemo(
+    () => computeTrackingKpis(tracking.products, locations, today),
+    [tracking.products, locations, today]
   );
+  const targetChecks = useMemo(() => checkTargets(trackingKpis, targets), [trackingKpis, targets]);
 
   // Filtered views based on TopBar plant/shift filters
   const filteredLines = useMemo(
@@ -144,9 +149,11 @@ export const App: React.FC = () => {
   const filteredAlerts = useMemo(
     () =>
       alerts.filter(
-        (a) => selectedPlantId === 'ALL' || a.plantId === selectedPlantId
+        (a) =>
+          (selectedPlantId === 'ALL' || a.plantId === selectedPlantId) &&
+          (!a.batchId || filteredBatches.some((b) => b.id === a.batchId))
       ),
-    [alerts, selectedPlantId]
+    [alerts, selectedPlantId, filteredBatches]
   );
 
   const kpiSummary = useMemo(() => computeKpiSummary(filteredBatches), [filteredBatches]);
@@ -224,8 +231,8 @@ export const App: React.FC = () => {
   const handleUploadProducts = async (file: File) => {
     if (!allowed('uploadFiles')) return;
     try {
-      const rows = await readProductRows(file);
-      const { state, result } = importProducts(trackingRef.current, rows, locations, {
+      const productFile = await readProductFile(file);
+      const { state, result } = importProducts(trackingRef.current, productFile, locations, {
         fileName: file.name,
         by: currentUser.name,
         at: new Date().toISOString(),
@@ -240,6 +247,7 @@ export const App: React.FC = () => {
         updated: 0,
         unchanged: 0,
         rejected: [],
+        ignoredColumns: [],
         fileError: error instanceof Error ? error.message : 'The file could not be read.',
       });
     }
@@ -264,8 +272,16 @@ export const App: React.FC = () => {
   const handleAddLocation = (name: string, type: TrackingLocation['type']) =>
     setLocations((prev) => [
       ...prev,
-      { id: `${type === 'Plant' ? 'PLT' : 'DST'}-${prev.length + 1}`, name, type, active: true },
+      { id: `${type === 'Plant' ? 'PLT' : 'DST'}-${prev.length + 1}`, name, type, active: true, normalDays: null },
     ]);
+
+  const handleSaveTargets = (next: TrackingTargets, normalDays: NormalDays) => {
+    if (!allowed('setTargets')) return;
+    setTargets(next);
+    setLocations((prev) =>
+      prev.map((l) => (l.id in normalDays ? { ...l, normalDays: normalDays[l.id] } : l))
+    );
+  };
 
   const handleDrillToLine = (plantId: string, lineId: string) => {
     setDrillSelection({
@@ -351,7 +367,7 @@ export const App: React.FC = () => {
     );
   };
 
-  const trackingReport = { ...tracking, locations, targets };
+  const trackingReport = { ...tracking, locations, targets, today };
 
   const handleExportPdf = () => {
     exportPdfKpiReport({
@@ -413,11 +429,16 @@ export const App: React.FC = () => {
             <ProductKpiDashboard
               products={tracking.products}
               locations={locations}
+              today={today}
+              range={shippedRange}
+              onChangeRange={setShippedRange}
               targets={targets}
               canSetTargets={allowed('setTargets')}
-              onSaveTargets={(next) => allowed('setTargets') && setTargets(next)}
+              canUpload={allowed('uploadFiles')}
+              onSaveTargets={handleSaveTargets}
               onShowProducts={handleShowProducts}
               onOpenProduct={handleOpenProduct}
+              onGoToUpload={() => setActiveTab('ingestion')}
             />
           )}
 
@@ -425,6 +446,7 @@ export const App: React.FC = () => {
             <ProductTracking
               products={tracking.products}
               locations={locations}
+              today={today}
               filters={productFilters}
               onChangeFilters={setProductFilters}
               selectedProductId={selectedProductId}
@@ -491,6 +513,7 @@ export const App: React.FC = () => {
                 canUpload={allowed('uploadFiles')}
                 lastResult={lastProductUpload}
                 onUploadFile={handleUploadProducts}
+                onShowDashboard={() => setActiveTab('tracking-kpi')}
               />
               <DataIngestionQuality
                 canUpload={allowed('uploadFiles')}
@@ -534,10 +557,14 @@ export const App: React.FC = () => {
                   products={tracking.products}
                   locations={locations}
                   targetChecks={targetChecks}
+                  lateNowCount={trackingKpis.lateNow}
                   canAcknowledge={allowed('acknowledgeAlerts')}
                   canClose={allowed('closeAlerts')}
                   onUpdateAlert={handleUpdateProductAlert}
                   onOpenProduct={handleOpenProduct}
+                  onShowLateNow={() =>
+                    handleShowProducts({ status: 'In Transit', lateOnly: true })
+                  }
                 />
               }
               canAcknowledge={allowed('acknowledgeAlerts')}

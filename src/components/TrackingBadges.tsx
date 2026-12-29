@@ -1,5 +1,5 @@
 import React from 'react';
-import { CheckCircle2, PackageCheck, PackageOpen, SearchX, TriangleAlert, Truck } from 'lucide-react';
+import { CheckCircle2, Clock, PackageCheck, PackageOpen, SearchX, TriangleAlert, Truck } from 'lucide-react';
 import type { DeliveryStatus, ProductCondition } from '../types/tracking';
 
 /** Chart colours, checked so that colour-blind users can tell them apart. */
@@ -8,6 +8,8 @@ export const CONDITION_COLORS: Record<ProductCondition, string> = {
   Damaged: '#E08A00',
   Missing: '#C0262D',
 };
+
+export const LATE_COLOR = '#5B5BD6';
 
 export const STATUS_COLORS: Record<DeliveryStatus, string> = {
   Packed: '#CF8A86',
@@ -35,6 +37,13 @@ export const ConditionBadge: React.FC<{ condition: ProductCondition }> = ({ cond
     </span>
   );
 };
+
+export const LateBadge: React.FC = () => (
+  <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full border whitespace-nowrap bg-indigo-50 text-indigo-800 border-indigo-200">
+    <Clock className="w-3 h-3" aria-hidden />
+    Late
+  </span>
+);
 
 export const StatusLabel: React.FC<{ status: DeliveryStatus }> = ({ status }) => {
   const Icon = STATUS_ICON[status];
