@@ -1,11 +1,14 @@
-export type UserRole = 'Engineer' | 'Manager' | 'Integrator';
+export type UserRole = 'System Admin' | 'Manager' | 'Engineer';
 
 export type NavTab =
+  | 'tracking-kpi'
+  | 'products'
   | 'dashboard'
   | 'drilldown'
   | 'ingestion'
   | 'ai-rca'
   | 'reports'
+  | 'users'
   | 'architecture';
 
 export type ShiftType = 'Shift A' | 'Shift B' | 'Shift C';

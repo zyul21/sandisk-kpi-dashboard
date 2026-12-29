@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { DashboardOverview } from './components/DashboardOverview';
@@ -7,6 +7,15 @@ import { DataIngestionQuality } from './components/DataIngestionQuality';
 import { AiInsightsChatbot } from './components/AiInsightsChatbot';
 import { AutomatedReportsAlerts } from './components/AutomatedReportsAlerts';
 import { SystemArchitectureRoi } from './components/SystemArchitectureRoi';
+import { ProductKpiDashboard } from './components/ProductKpiDashboard';
+import {
+  ProductTracking,
+  type NewProductInput,
+  type ProductUpdateInput,
+} from './components/ProductTracking';
+import { ProductAlerts } from './components/ProductAlerts';
+import { ProductUpload } from './components/ProductUpload';
+import { UsersAndLocations } from './components/UsersAndLocations';
 import {
   BASELINE_TREND,
   INITIAL_ALERTS,
@@ -19,6 +28,7 @@ import {
   LINES,
   PLANTS,
 } from './data/mockManufacturingData';
+import { INITIAL_LOCATIONS, INITIAL_TRACKING, INITIAL_USERS } from './data/mockTrackingData';
 import type {
   DataErrorLog,
   DrillDownSelection,
@@ -32,16 +42,45 @@ import type {
   ThresholdAlert,
   UserRole,
 } from './types/kpi';
+import type {
+  AppUser,
+  ProductFilters,
+  ProductImportResult,
+  TrackingLocation,
+  TrackingState,
+  TrackingTargets,
+} from './types/tracking';
 import { computeDataQualitySummary, computeKpiSummary } from './utils/kpiCalculations';
 import { parseSimulatedEmail, parseSpreadsheetFile } from './utils/ingestionParser';
 import { exportExcelKpiReport, exportPdfKpiReport } from './utils/exporters';
+import { HOME_TAB, can, canOpenTab, type Permission } from './utils/permissions';
+import {
+  DEFAULT_TARGETS,
+  NO_PRODUCT_FILTERS,
+  addProduct,
+  applyProductUpdate,
+  checkTargets,
+  computeTrackingKpis,
+  updateProductAlert,
+} from './utils/productTracking';
+import { importProducts, readProductRows } from './utils/productImport';
+
+/** Until there is a login page, the app opens as the sample Manager. */
+const FIRST_USER = INITIAL_USERS.find((u) => u.role === 'Manager') ?? INITIAL_USERS[0];
+
+const timeNow = () => new Date().toTimeString().slice(0, 5);
 
 export const App: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
-  const [role, setRole] = useState<UserRole>('Engineer');
+  const [users, setUsers] = useState<AppUser[]>(INITIAL_USERS);
+  const [currentUserId, setCurrentUserId] = useState(FIRST_USER.id);
+  const currentUser = users.find((u) => u.id === currentUserId) ?? FIRST_USER;
+  const role = currentUser.role;
+  const allowed = (permission: Permission) => can(role, permission);
+
+  const [activeTab, setActiveTab] = useState<NavTab>(HOME_TAB[FIRST_USER.role]);
   const [selectedPlantId, setSelectedPlantId] = useState<string>('ALL');
   const [selectedShift, setSelectedShift] = useState<ShiftType | 'ALL'>('ALL');
-  const [lastSynced, setLastSynced] = useState<string>('16:30 MYT');
+  const [lastSynced, setLastSynced] = useState<string | null>(null);
 
   const [batches, setBatches] = useState<ProductionBatch[]>(INITIAL_BATCHES);
   const [fgUnits, setFgUnits] = useState<FGUnit[]>(INITIAL_FG_UNITS);
@@ -58,6 +97,30 @@ export const App: React.FC = () => {
     batchId: null,
     fgId: null,
   });
+
+  // Product tracking
+  const [tracking, setTracking] = useState<TrackingState>(INITIAL_TRACKING);
+  const [locations, setLocations] = useState<TrackingLocation[]>(INITIAL_LOCATIONS);
+  const [targets, setTargets] = useState<TrackingTargets>(DEFAULT_TARGETS);
+  const [productFilters, setProductFilters] = useState<ProductFilters>(NO_PRODUCT_FILTERS);
+  const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
+  const [lastProductUpload, setLastProductUpload] = useState<ProductImportResult | null>(null);
+
+  // Open every page at the top.
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [activeTab]);
+
+  // An upload waits for the file to be read, so it needs the newest data when it finishes.
+  const trackingRef = useRef(tracking);
+  useEffect(() => {
+    trackingRef.current = tracking;
+  }, [tracking]);
+
+  const targetChecks = useMemo(
+    () => checkTargets(computeTrackingKpis(tracking.products), targets),
+    [tracking.products, targets]
+  );
 
   // Filtered views based on TopBar plant/shift filters
   const filteredLines = useMemo(
@@ -93,8 +156,10 @@ export const App: React.FC = () => {
   );
 
   const openAlertsCount = useMemo(
-    () => alerts.filter((a) => a.status === 'OPEN').length,
-    [alerts]
+    () =>
+      alerts.filter((a) => a.status === 'OPEN').length +
+      tracking.alerts.filter((a) => a.status === 'OPEN').length,
+    [alerts, tracking.alerts]
   );
 
   const qualityIssuesCount = useMemo(
@@ -109,6 +174,98 @@ export const App: React.FC = () => {
         : PLANTS.find((p) => p.id === selectedPlantId)?.name ?? selectedPlantId;
     return `${plantLabel} · ${selectedShift === 'ALL' ? 'All Shifts' : selectedShift}`;
   }, [selectedPlantId, selectedShift]);
+
+  const handleSwitchUser = (userId: string) => {
+    const user = users.find((u) => u.id === userId);
+    if (!user) return;
+    setCurrentUserId(user.id);
+    setActiveTab(HOME_TAB[user.role]);
+  };
+
+  const handleShowProducts = useCallback((filters: Partial<ProductFilters>) => {
+    setProductFilters({ ...NO_PRODUCT_FILTERS, ...filters });
+    setSelectedProductId(null);
+    setActiveTab('products');
+  }, []);
+
+  const handleOpenProduct = (productId: string) => {
+    setProductFilters(NO_PRODUCT_FILTERS);
+    setSelectedProductId(productId);
+    setActiveTab('products');
+  };
+
+  // The mobile app and the AI can use applyProductUpdate in the same way, with their own source.
+  const handleUpdateProduct = (input: ProductUpdateInput) => {
+    if (!allowed('updateProducts')) return;
+    const update = {
+      ...input,
+      at: new Date().toISOString(),
+      by: currentUser.name,
+      source: 'Web' as const,
+    };
+    setTracking((prev) => applyProductUpdate(prev, update));
+    setLastSynced(timeNow());
+  };
+
+  const handleAddProduct = (input: NewProductInput) => {
+    if (!allowed('updateProducts')) return;
+    const product = {
+      ...input,
+      at: new Date().toISOString(),
+      by: currentUser.name,
+      source: 'Web' as const,
+    };
+    setTracking((prev) => addProduct(prev, product));
+    setProductFilters(NO_PRODUCT_FILTERS);
+    setSelectedProductId(product.id);
+    setLastSynced(timeNow());
+  };
+
+  const handleUploadProducts = async (file: File) => {
+    if (!allowed('uploadFiles')) return;
+    try {
+      const rows = await readProductRows(file);
+      const { state, result } = importProducts(trackingRef.current, rows, locations, {
+        fileName: file.name,
+        by: currentUser.name,
+        at: new Date().toISOString(),
+      });
+      setTracking(state);
+      setLastProductUpload(result);
+      if (result.added + result.updated > 0) setLastSynced(timeNow());
+    } catch (error) {
+      setLastProductUpload({
+        fileName: file.name,
+        added: 0,
+        updated: 0,
+        unchanged: 0,
+        rejected: [],
+        fileError: error instanceof Error ? error.message : 'The file could not be read.',
+      });
+    }
+  };
+
+  const handleUpdateProductAlert = (
+    alertId: string,
+    status: 'ACKNOWLEDGED' | 'CLOSED',
+    note: string
+  ) => {
+    if (!allowed(status === 'CLOSED' ? 'closeAlerts' : 'acknowledgeAlerts')) return;
+    const entry = { at: new Date().toISOString(), by: currentUser.name, note };
+    setTracking((prev) => updateProductAlert(prev, alertId, status, entry));
+  };
+
+  const handleAddUser = (name: string, newRole: UserRole) =>
+    setUsers((prev) => [
+      ...prev,
+      { id: `USR-${String(prev.length + 1).padStart(2, '0')}`, name, role: newRole, active: true },
+    ]);
+
+  const handleAddLocation = (name: string, type: TrackingLocation['type']) =>
+    setLocations((prev) => [
+      ...prev,
+      { id: `${type === 'Plant' ? 'PLT' : 'DST'}-${prev.length + 1}`, name, type, active: true },
+    ]);
 
   const handleDrillToLine = (plantId: string, lineId: string) => {
     setDrillSelection({
@@ -126,6 +283,7 @@ export const App: React.FC = () => {
   };
 
   const handleUpdateFgStatus = (fgId: string, status: FGStatus) => {
+    if (!allowed('releaseFgUnits')) return;
     setFgUnits((prev) =>
       prev.map((u) =>
         u.fgId === fgId
@@ -156,18 +314,20 @@ export const App: React.FC = () => {
     if (result.fgUnits.length > 0) {
       setFgUnits((prev) => [...result.fgUnits, ...prev]);
     }
-    setLastSynced(new Date().toTimeString().slice(0, 5) + ' MYT');
+    setLastSynced(timeNow());
     setLastIngestBanner(
       `Job ${result.job.id} (${result.job.fileName}): ${result.job.rowsAccepted}/${result.job.rowsProcessed} batches accepted, ${result.job.missingDataPct}% missing fields, ${result.errors.length} SO4 log entries recorded.`
     );
   };
 
   const handleUploadFile = async (file: File) => {
+    if (!allowed('uploadFiles')) return;
     const result = await parseSpreadsheetFile(file);
     applyIngestionResult(result);
   };
 
   const handleParseEmail = (emailBody: string, label: string) => {
+    if (!allowed('uploadFiles')) return;
     const result = parseSimulatedEmail(emailBody, label);
     applyIngestionResult(result);
   };
@@ -177,6 +337,7 @@ export const App: React.FC = () => {
     status: ThresholdAlert['status'],
     auditNote?: string
   ) => {
+    if (!allowed(status === 'RESOLVED' ? 'closeAlerts' : 'acknowledgeAlerts')) return;
     setAlerts((prev) =>
       prev.map((a) =>
         a.id === alertId
@@ -190,6 +351,8 @@ export const App: React.FC = () => {
     );
   };
 
+  const trackingReport = { ...tracking, locations, targets };
+
   const handleExportPdf = () => {
     exportPdfKpiReport({
       plants: PLANTS,
@@ -198,6 +361,7 @@ export const App: React.FC = () => {
       alerts: filteredAlerts,
       qualitySummary,
       scopeLabel,
+      tracking: trackingReport,
     });
   };
 
@@ -209,6 +373,8 @@ export const App: React.FC = () => {
       fgUnits,
       alerts: filteredAlerts,
       errorLogs,
+      scopeLabel,
+      tracking: trackingReport,
     });
   };
 
@@ -225,8 +391,9 @@ export const App: React.FC = () => {
       <div className="flex-1 flex flex-col min-w-0">
         <TopBar
           activeTab={activeTab}
-          role={role}
-          onChangeRole={setRole}
+          users={users.filter((u) => u.active)}
+          currentUserId={currentUser.id}
+          onSwitchUser={handleSwitchUser}
           plants={PLANTS}
           selectedPlantId={selectedPlantId}
           onChangePlant={setSelectedPlantId}
@@ -242,9 +409,54 @@ export const App: React.FC = () => {
         />
 
         <main className="flex-1 p-6 max-w-[1600px] w-full mx-auto">
+          {activeTab === 'tracking-kpi' && (
+            <ProductKpiDashboard
+              products={tracking.products}
+              locations={locations}
+              targets={targets}
+              canSetTargets={allowed('setTargets')}
+              onSaveTargets={(next) => allowed('setTargets') && setTargets(next)}
+              onShowProducts={handleShowProducts}
+              onOpenProduct={handleOpenProduct}
+            />
+          )}
+
+          {activeTab === 'products' && (
+            <ProductTracking
+              products={tracking.products}
+              locations={locations}
+              filters={productFilters}
+              onChangeFilters={setProductFilters}
+              selectedProductId={selectedProductId}
+              onSelectProduct={setSelectedProductId}
+              canUpdate={allowed('updateProducts')}
+              onAddProduct={handleAddProduct}
+              onUpdateProduct={handleUpdateProduct}
+            />
+          )}
+
+          {activeTab === 'users' && canOpenTab(role, 'users') && (
+            <UsersAndLocations
+              users={users}
+              currentUserId={currentUser.id}
+              locations={locations}
+              onAddUser={handleAddUser}
+              onChangeUser={(userId, patch) =>
+                setUsers((prev) => prev.map((u) => (u.id === userId ? { ...u, ...patch } : u)))
+              }
+              onAddLocation={handleAddLocation}
+              onToggleLocation={(id) =>
+                setLocations((prev) =>
+                  prev.map((l) => (l.id === id ? { ...l, active: !l.active } : l))
+                )
+              }
+            />
+          )}
+
           {activeTab === 'dashboard' && (
             <DashboardOverview
               role={role}
+              canAcknowledge={allowed('acknowledgeAlerts')}
               plants={PLANTS}
               lines={filteredLines}
               batches={filteredBatches}
@@ -269,18 +481,27 @@ export const App: React.FC = () => {
               onChangeSelection={setDrillSelection}
               onInvestigateWithAi={handleInvestigateWithAi}
               onUpdateFgStatus={handleUpdateFgStatus}
+              canReleaseFgUnits={allowed('releaseFgUnits')}
             />
           )}
 
           {activeTab === 'ingestion' && (
-            <DataIngestionQuality
-              jobs={jobs}
-              errorLogs={errorLogs}
-              qualitySummary={qualitySummary}
-              onUploadFile={handleUploadFile}
-              onParseEmail={handleParseEmail}
-              lastIngestBanner={lastIngestBanner}
-            />
+            <div className="space-y-5">
+              <ProductUpload
+                canUpload={allowed('uploadFiles')}
+                lastResult={lastProductUpload}
+                onUploadFile={handleUploadProducts}
+              />
+              <DataIngestionQuality
+                canUpload={allowed('uploadFiles')}
+                jobs={jobs}
+                errorLogs={errorLogs}
+                qualitySummary={qualitySummary}
+                onUploadFile={handleUploadFile}
+                onParseEmail={handleParseEmail}
+                lastIngestBanner={lastIngestBanner}
+              />
+            </div>
           )}
 
           {activeTab === 'ai-rca' && (
@@ -307,6 +528,21 @@ export const App: React.FC = () => {
 
           {activeTab === 'reports' && (
             <AutomatedReportsAlerts
+              productAlerts={
+                <ProductAlerts
+                  alerts={tracking.alerts}
+                  products={tracking.products}
+                  locations={locations}
+                  targetChecks={targetChecks}
+                  canAcknowledge={allowed('acknowledgeAlerts')}
+                  canClose={allowed('closeAlerts')}
+                  onUpdateAlert={handleUpdateProductAlert}
+                  onOpenProduct={handleOpenProduct}
+                />
+              }
+              canAcknowledge={allowed('acknowledgeAlerts')}
+              canClose={allowed('closeAlerts')}
+              canManageSchedules={allowed('manageSchedules')}
               kpiSummary={kpiSummary}
               qualitySummary={qualitySummary}
               alerts={filteredAlerts}
@@ -322,7 +558,7 @@ export const App: React.FC = () => {
                 setSchedules((prev) =>
                   prev.map((s) =>
                     s.id === id
-                      ? { ...s, lastGenerated: `${new Date().toISOString().slice(0, 16).replace('T', ' ')} MYT` }
+                      ? { ...s, lastGenerated: `${new Date().toLocaleDateString('en-CA')} ${timeNow()}` }
                       : s
                   )
                 )
